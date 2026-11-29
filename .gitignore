@@ -1,0 +1,20 @@
+# 依赖
+node_modules/
+
+# 本机构建 / 运行产物
+*.log
+poke/
+dist/
+coverage/
+
+# 我改代码时留的备份（一律不进仓库）
+*.bak
+*.bak-*
+*.before-clean
+*.orig
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

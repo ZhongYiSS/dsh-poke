@@ -1,0 +1,355 @@
+/**
+ * 抽卡机的核心单测。
+ * 干什么：把「洗配置 / 三层配置回落 / 闸门顺序 / 话头渲染 / 分数解析 / 结算 / 记录补分」这些不依赖宿主的
+ *         逻辑钉住，改坏了立刻红。
+ * 什么时候用：`npm test`。
+ * 什么时候别用：不要在这里测「注入真的进了会话」——那要真宿主，属于冒烟。
+ * 常见坑：
+ *   - tick 的 `inject` 要换成假的（真注入会去 import 宿主 peer 依赖）。
+ *   - 0.2.0 起会话不再有自己的数字：想改阈值/概率就得先改「方案」，再让会话指过去。
+ *   - `settleOne` 走的是 `profileOf`，测试里别忘了同时写 state 和 config。
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  defaultConfig, normalizeConfig, normalizeSession, normalizeProfile,
+  writeConfig, readConfig, profileOf, poolOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
+} from '../lib/config.mjs'
+import { tickOnce, labelOf } from '../lib/tick.mjs'
+import { parseScore, costOf, settleRound, createFeedback, textOfMessage } from '../lib/feedback.mjs'
+import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
+import { renderCue } from '../lib/cue.mjs'
+import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
+
+const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
+
+function session(over = {}) {
+  return normalizeSession({ sessionId: 'session-aaaa1111', ...over })
+}
+
+/** 造一份配置：改默认方案 p1 的数字，再把会话挂上去 */
+function cfgWith(patch = {}, sessionOver = {}, profilePatch = {}) {
+  const c = defaultConfig()
+  const profiles = c.profiles.map((p) => (p.id === 'p1' ? { ...p, ...profilePatch } : p))
+  return normalizeConfig({ ...c, ...patch, profiles, sessions: [session(sessionOver)] })
+}
+
+test('配置：默认两套方案 + 一套事件池 + 零个会话', () => {
+  const c = normalizeConfig(defaultConfig())
+  assert.equal(c.profiles.length, 2)
+  assert.equal(c.profiles[0].name, '日常')
+  assert.equal(c.profiles[1].name, '主动')
+  assert.equal(c.pools.length, 1)
+  assert.equal(c.sessions.length, 0)
+  assert.equal(c.defaultProfileId, c.profiles[0].id)
+  assert.equal(c.defaultPoolId, c.pools[0].id)
+})
+
+test('配置：方案里的脏数据被夹回来', () => {
+  const p = normalizeProfile({
+    id: 'px', name: '  乱写  ', tickMinutes: 9999, threshold: 999, risePerTick: -5,
+    triggerPmax: 5, releaseBase: 999, releaseSpan: -1, wFloor: -999,
+    limitHours: 999, limitMax: -3, quietFrom: '乱写', quietTo: '25:99',
+  }, 'px')
+  assert.equal(p.tickMinutes, 240)
+  assert.equal(p.threshold, 100)
+  assert.equal(p.risePerTick, 0)
+  assert.equal(p.triggerPmax, 1)
+  assert.equal(p.wFloor, -100)
+  assert.equal(p.name, '乱写')
+  assert.equal(p.quietFrom, PROFILE_DEFAULTS.quietFrom)
+})
+
+test('配置：会话只留 id/名字/开关/两套方案，没 sessionId 的丢掉、重复只留一条', () => {
+  const c = normalizeConfig({
+    ...defaultConfig(),
+    sessions: [
+      { sessionId: '', threshold: 10 },
+      { sessionId: 'session-a', label: '一号', profileId: 'p2', poolId: 'e1' },
+      { sessionId: 'session-a', label: '第二个' },
+    ],
+  })
+  assert.equal(c.sessions.length, 1)
+  const s = c.sessions[0]
+  assert.equal(s.sessionId, 'session-a')
+  assert.equal(s.label, '一号')
+  assert.equal(s.profileId, 'p2')
+  assert.equal(s.threshold, undefined) // 会话不再有自己的数字
+})
+
+test('三层回落：会话指到不存在的方案 → 用默认那套', () => {
+  const c = normalizeConfig({
+    sessions: [{ sessionId: 'session-a', profileId: 'nope', poolId: 'nope' }],
+  })
+  assert.equal(c.sessions[0].profileId, c.defaultProfileId)
+  assert.equal(c.sessions[0].poolId, c.defaultPoolId)
+  assert.equal(profileOf(c, c.sessions[0]).id, c.defaultProfileId)
+  assert.equal(poolOf(c, c.sessions[0]).id, c.defaultPoolId)
+  // 连默认都指坏（理论到不了）也别炸
+  assert.ok(profileOf({ profiles: [] }, {}) === undefined)
+})
+
+test('迁移：老配置（全局 tickMinutes + 单事件池 + 内联数字）搬成 p1/e1', () => {
+  const c = normalizeConfig({
+    tickMinutes: 7,
+    events: [{ id: 'chat', label: '说句话', weight: 50, bonus: 2, enabled: true }],
+    sessions: [{ sessionId: 'session-old', threshold: 12 }],
+  })
+  assert.equal(c.profiles.length, 2) // 迁移时把「主动」也带上
+  assert.equal(c.profiles[0].id, 'p1')
+  assert.equal(c.profiles[1].name, '主动')
+  assert.equal(c.profiles[0].tickMinutes, 7)
+  assert.equal(c.pools.length, 1)
+  assert.equal(c.pools[0].id, 'e1')
+  const chat = c.pools[0].events.find((e) => e.id === 'chat')
+  assert.equal(chat.weight, 50) // 老配置里的份数搬过来了，其余槽位用默认补齐
+  assert.equal(c.sessions[0].sessionId, 'session-old')
+  assert.equal(c.sessions[0].profileId, 'p1')
+})
+
+test('配置：存进去再读出来还是一样', () => {
+  const h = home()
+  const c = cfgWith({}, { label: '私聊' })
+  assert.equal(writeConfig(h, c), true)
+  assert.equal(existsSync(join(h, 'config.json')), true)
+  const back = readConfig(h)
+  assert.equal(back.sessions[0].label, '私聊')
+  assert.equal(back.profiles.length, 2)
+  assert.equal(back.pools[0].events.length, c.pools[0].events.length)
+})
+
+test('labelOf：没备注就用 id 尾巴', () => {
+  assert.equal(labelOf({ sessionId: 'x', label: '私聊' }), '私聊')
+  assert.equal(labelOf({ sessionId: 'session-0123456789abcdef', label: '' }), '456789abcdef')
+})
+
+test('话头：抽卡轮渲染出该有的东西', () => {
+  const text = renderCue({
+    cue: null, kind: 'bubble', modeLabel: '深夜', periodLabel: '深夜',
+    countToday: 2, lastAgoText: '3 小时前', w: 62,
+    event: { id: 'chat', label: '说句话' }, candidates: [], note: '',
+    chatLabel: '私聊', chatId: 'private:10001', emptyCandidates: true,
+  })
+  assert.match(text, /\[抽卡\]/)
+  assert.match(text, /深夜 · 今天第 2 次/)
+  assert.match(text, /说句话/)
+  assert.match(text, /\[SCORE 0-10\]/)
+  assert.doesNotMatch(text, /\[HOLD\]/) // 2026-11-30：新通道不会再吞消息，[HOLD] 撤掉
+  assert.doesNotMatch(text, /泡泡/)
+  assert.doesNotMatch(text, /本轮不用打分/)
+})
+
+test('闸门：会话关了就不跑', async () => {
+  const h = home()
+  const cfg = cfgWith({}, { enabled: false })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].skipped, 'session-off')
+})
+
+test('闸门：免打扰期间不涨权重（方案里的免打扰）', async () => {
+  const h = home()
+  const now = new Date(2026, 0, 1, 3, 0, 0).getTime() // 凌晨 3 点
+  const cfg = cfgWith({}, {}, { quietEnabled: true, quietFrom: '00:00', quietTo: '09:00', risePerTick: 5 })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, force: false, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].skipped, 'quiet')
+  const b = readBuckets(h)['session-aaaa1111']
+  assert.equal(b?.w ?? 0, 0)
+})
+
+test('闸门：权重低于门槛不开口（门槛读方案）', async () => {
+  const h = home()
+  const now = new Date(2026, 0, 2, 12, 0, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 80, risePerTick: 0 })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, force: false, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].skipped, 'below')
+})
+
+test('抽一发：手动强制时绕过门槛（面板按钮「不管权重」）', async () => {
+  const h = home()
+  const now = new Date(2026, 0, 2, 12, 0, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 80, risePerTick: 0 })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, force: true, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].ok, true)
+  assert.notEqual(out.results[0].skipped, 'below')
+})
+
+test('闸门：换一套方案，门槛跟着变', async () => {
+  const h = home()
+  const c = defaultConfig()
+  c.profiles = c.profiles.map((p) => (p.id === 'p1' ? { ...p, threshold: 80 } : { ...p, threshold: 0, risePerTick: 0, triggerPmax: 1 }))
+  const cfg = normalizeConfig({ ...c, sessions: [session({ profileId: 'p2' })] })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].ok, true)
+  assert.equal(out.results[0].profile, '主动')
+})
+
+test('成功注入：写历史、写记录、推窗口、加事件分', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const calls = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true,
+    inject: async (_ctx, id, text) => { calls.push({ id, text }); return { ok: true } },
+  })
+  assert.equal(out.results[0].ok, true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].id, 'session-aaaa1111')
+  assert.match(calls[0].text, /\[抽卡\]/)
+  const b = readBuckets(h)['session-aaaa1111']
+  assert.equal(b.todayCount, 1)
+  assert.equal(b.window.length, 1)
+  assert.ok(b.w > 0) // 抽中事件有加分
+  const rows = readFileSync(join(h, 'history.jsonl'), 'utf8').trim().split('\n')
+  assert.equal(rows.length, 1)
+  assert.equal(JSON.parse(rows[0]).delivered, true)
+  // 记录：抽到了什么
+  const runs = recentRuns(h, 5)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].sessionId, 'session-aaaa1111')
+  assert.equal(typeof runs[0].event, 'string')
+  assert.equal(runs[0].score, null)
+})
+
+test('dryRun：渲染但不注入、不记账、不写记录', async () => {
+  const h = home()
+  const cfg = cfgWith({ dryRun: true }, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const calls = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true,
+    inject: async () => { calls.push(1); return { ok: true } },
+  })
+  assert.equal(calls.length, 0)
+  assert.equal(out.results[0].dryRun, true)
+  assert.match(out.results[0].text, /\[抽卡\]/)
+  const b = readBuckets(h)['session-aaaa1111']
+  assert.equal(b.todayCount, 0)
+  assert.equal(recentRuns(h, 5).length, 0)
+})
+
+test('会话没在跑：不记账、不写历史', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: false, error: 'not-running' }) })
+  assert.equal(out.results[0].skipped, 'inject-not-running')
+  assert.equal(existsSync(join(h, 'history.jsonl')), false)
+  assert.equal(recentRuns(h, 5).length, 0)
+})
+
+test('记录：分数只补给最近一条没打分的，补过就不再动', () => {
+  const h = home()
+  appendRun(h, { at: 1, sessionId: 'session-a', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
+  appendRun(h, { at: 2, sessionId: 'session-b', event: 'video', eventLabel: '刷视频', w0: 50, w1: 60, text: 'y' })
+  assert.equal(scoreRun(h, 'session-a', 80, 3), true)
+  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-a').score, 80)
+  // 已经打过分，再补就返回 false、不改旧值
+  assert.equal(scoreRun(h, 'session-a', 10, 4), false)
+  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-a').score, 80)
+  // 别的会话不受影响
+  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-b').score, null)
+  // 没记录过的会话：补不上，不编
+  assert.equal(scoreRun(h, 'session-zzz', 50, 5), false)
+})
+
+test('记录：只留最近 RUNS_MAX 条', () => {
+  const h = home()
+  for (let i = 0; i < 410; i += 1) appendRun(h, { at: i, sessionId: 'session-a', event: 'chat', text: 'x' })
+  const rows = recentRuns(h, 999)
+  assert.ok(rows.length <= 400)
+  assert.equal(rows[0].at, 409) // 倒序，最新在前
+})
+
+test('分数解析：0-10 与 0-100 都认', () => {
+  assert.equal(parseScore('聊得不错 [SCORE 8]'), 80)
+  assert.equal(parseScore('[SCORE 100]'), 100)
+  assert.equal(parseScore('[SCORE 0]'), 0)
+  assert.equal(parseScore('没有分数'), null)
+})
+
+test('结算：分越高扣得越少', () => {
+  assert.ok(costOf(0) > costOf(50))
+  assert.ok(costOf(50) > costOf(100))
+  assert.equal(costOf(100, { base: 40, span: 40 }), 40)
+  assert.equal(costOf(0, { base: 40, span: 40 }), 80)
+  assert.equal(settleRound(60, 80, { base: 40, span: 40, floor: -50 }), 12)
+  assert.equal(settleRound(0, 0, { base: 40, span: 40, floor: -50 }), -50)
+})
+
+test('textOfMessage：只取 text 段', () => {
+  const t = textOfMessage({ content: [{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }] })
+  assert.equal(t, 'a\nb')
+})
+
+/** 造一个假的 ctx：只实现 we subscribe 的 on()，手动 fire 事件 */
+function fakeCtx() {
+  const handlers = []
+  return {
+    on(name, fn) { handlers.push({ name, fn }) },
+    emit(name, session, event) { for (const h of handlers) if (h.name === name) h.fn(session, event) },
+    handlerCount: () => handlers.length,
+  }
+}
+
+test('反馈：armed 才结算，分数按方案扣，并补进记录', async () => {
+  const h = home()
+  const ctx = fakeCtx()
+  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
+  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
+  appendRun(h, { at: 1, sessionId: 'session-aaaa1111', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
+
+  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
+  assert.equal(fb.pendingCount(), 0)
+  fb.arm('session-aaaa1111')
+  assert.equal(fb.pendingCount(), 1)
+
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '聊得开心 [SCORE 10]' }] } },
+  })
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
+
+  assert.equal(fb.pendingCount(), 0)
+  const b = readBuckets(h)['session-aaaa1111']
+  assert.equal(b.w, 20) // 60 - (40 + 0) = 20
+  assert.equal(recentRuns(h, 5)[0].score, 100)
+  fb.dispose()
+})
+
+test('反馈：HOLD 不结算（权重不动、记录不补分）', () => {
+  const h = home()
+  const ctx = fakeCtx()
+  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
+  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
+  appendRun(h, { at: 1, sessionId: 'session-aaaa1111', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
+
+  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
+  fb.arm('session-aaaa1111')
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '[HOLD]' }] } },
+  })
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
+
+  assert.equal(readBuckets(h)['session-aaaa1111'].w, 60)
+  assert.equal(recentRuns(h, 5)[0].score, null)
+  fb.dispose()
+})
+
+test('反馈：没写分数按 5 分（50）算', () => {
+  const h = home()
+  const ctx = fakeCtx()
+  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
+  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
+  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
+  fb.arm('session-aaaa1111')
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '忘了打分' }] } },
+  })
+  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
+  assert.equal(readBuckets(h)['session-aaaa1111'].w, 0) // 60 - (40 + 20)
+  fb.dispose()
+})
