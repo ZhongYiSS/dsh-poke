@@ -45,8 +45,6 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 {
   "enabled": true,
   "dryRun": false,          // true = 只渲染话头不注入，调试用
-  "followupMaxHours": 12,
-  "followupPerDay": 20,
   "defaultProfileId": "p1",
   "defaultPoolId": "e1",
   "profiles": [
@@ -71,7 +69,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
   ],
   "sessions": [
     {
-      "sessionId": "session-75338a0e-ff8d-4d26-9fb2-8c7dfb67dcfe",
+      "sessionId": "session-1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
       "label": "私聊",
       "enabled": true,
       "profileId": "p1",
@@ -109,11 +107,10 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | `{{candidates}}` | 准备好的候选（目前只有视频用得上，可空） |
 | `{{note}}` | 备注（可空） |
 
-插件还会在末尾固定加三句（不可编辑）：
+插件还会在末尾固定加两句（不可编辑）：
 
 ```
 这一条是插件定时塞给你的，不是他发来的。
-不想理就只回 [HOLD]，这一句会被吞掉。
 说完了另起一行写 [SCORE 0-10]，给这一轮打个分（0=完全不想理，10=聊得很开心）。
 ```
 
@@ -147,7 +144,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | GET | `/runs` | 抽到的卡：`?limit=60`，每条带抽到什么、多少分、权重前后 |
 | GET | `/ledger` | 权重流水：`?limit=200`，每条带 kind（rise/spend/settle/bonus）、delta、w0→w1 |
 | GET | `/running` | 宿主现在开着的会话 id |
-| GET | `/history` `/ledger` | 开口记录 / 权重流水 |
+| GET | `/history` | 最近几次开口记录 |
 
 `POST /tick` + `dryRun: true` 是最好用的调试组合：只渲染话头、不碰会话，返回的 `text`
 就是她要看到的那段。
