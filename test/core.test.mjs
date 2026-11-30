@@ -23,6 +23,7 @@ import { tickOnce, labelOf } from '../lib/tick.mjs'
 import { parseScore, costOf, settleRound, createFeedback, textOfMessage } from '../lib/feedback.mjs'
 import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
 import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } from '../lib/cue.mjs'
+import { parseTimes, dueSlot, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
@@ -404,4 +405,49 @@ test('话头多套：存盘读回来，会话绑的那套还在', () => {
   assert.equal(back.defaultCueId, id)
   assert.equal(back.sessions[0].cueId, 'c1')
   assert.equal(cueOf(back, back.sessions[0]).id, 'c1')
+})
+
+test('定时抽卡：时刻表洗干净（去重、升序、认全角冒号、上限）', () => {
+  assert.deepEqual(parseTimes('9:00, 21:30 07:00 9:00'), ['07:00', '09:00', '21:30'])
+  assert.deepEqual(parseTimes(['23:59', '00:00']), ['00:00', '23:59'])
+  assert.deepEqual(parseTimes('09：05'), ['09:05'])
+  assert.deepEqual(parseTimes(['25:00', 'aa', '', '7:5']), [])
+  const many = parseTimes(Array.from({ length: 20 }, (_, i) => String(i % 24).padStart(2, '0') + ':00'))
+  assert.equal(many.length, TIMES_MAX)
+})
+
+test('定时抽卡：到点才算，抽过的不再抽，第二天的同名档要重抽', () => {
+  const p = normalizeProfile({ id: 'p1', name: '定量', scheduleEnabled: true, scheduleTimes: ['09:00'] })
+  const at = (h, m, day) => new Date(2026, 10, day, h, m, 0, 0).getTime()
+  assert.equal(dueSlot(p, [], at(8, 59, 30)), null, '没到点不该抽')
+  const first = dueSlot(p, [], at(9, 0, 30))
+  assert.equal(first.hhmm, '09:00')
+  assert.equal(first.missed, false)
+  const fired = markFired([], first.slotId)
+  assert.equal(dueSlot(p, fired, at(9, 1, 30)), null, '同一档抽过就不该再抽')
+  assert.equal(dueSlot(p, fired, at(9, 0, 31)).hhmm, '09:00', '第二天同一时刻还得抽')
+})
+
+test('定时抽卡：迟到超过 CATCHUP_MIN 只算错过，不补抽', () => {
+  const p = normalizeProfile({ id: 'p1', name: '定量', scheduleEnabled: true, scheduleTimes: ['09:00'] })
+  const late = new Date(2026, 10, 30, 9, CATCHUP_MIN + 5, 0, 0).getTime()
+  const slot = dueSlot(p, [], late)
+  assert.equal(slot.missed, true)
+  assert.ok(slot.lateMin > CATCHUP_MIN)
+  assert.equal(slotKey(late, '09:00').endsWith('09:00'), true)
+})
+
+test('定时抽卡：关着的时候一律不抽；存盘读回来还在', () => {
+  const off = normalizeProfile({ id: 'p1', scheduleEnabled: false, scheduleTimes: ['09:00'] })
+  assert.equal(dueSlot(off, [], new Date(2026, 10, 30, 9, 5, 0, 0).getTime()), null)
+  const home = mkdtempSync(join(tmpdir(), 'poke-sched-'))
+  const cfg = defaultConfig()
+  cfg.profiles[0].scheduleEnabled = true
+  cfg.profiles[0].scheduleTimes = ['21:30', '09:00']
+  cfg.profiles[0].scheduleScope = 'first'
+  assert.equal(writeConfig(home, cfg), true)
+  const back = readConfig(home)
+  assert.deepEqual(back.profiles[0].scheduleTimes, ['09:00', '21:30'])
+  assert.equal(back.profiles[0].scheduleEnabled, true)
+  assert.equal(back.profiles[0].scheduleScope, 'first')
 })
