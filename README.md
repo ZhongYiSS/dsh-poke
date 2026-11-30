@@ -92,6 +92,10 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 
 ## 话头
 
+话头可以存好几套（最多 12 套）：一套一个名字、模板各不相同。会话卡上有「话头」下拉，
+想给某个群换一种口气就给它单挑一套；没挑的跟着带 ★ 的默认那套走。
+老的「只有一份话头」的配置会自动包成一套叫「默认」的，模板内容一个字不丢。
+
 模板里能用的占位符（面板「话头」页也有圆片可以点）：
 
 | 占位符 | 内容 |
@@ -136,9 +140,12 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | POST | `/pools/remove` | `{id}` 删一池（同上） |
 | GET/POST | `/events` | `?poolId=` 读某池 / 写回某池（`{poolId, events}`） |
 | POST | `/events/reset` | `{poolId}` 恢复默认池 |
-| GET/POST | `/cue` | 读话头与占位符 / 写话头 |
+| GET | `/cue` | 读默认话头 + 全部话头 + 占位符 |
+| POST | `/cues` | `{cue}` 新建（不带 id）或改一套（带 id） |
+| POST | `/cues/remove` | `{id}` 删一套；绑着它的会话退回跟默认 |
+| POST | `/cues/default` | `{id}` 指定哪套是默认 |
 | POST | `/cue/preview` | `{cue, poolId?}` 拿三个事件的渲染样例 |
-| POST | `/session` | `{sessionId, patch}` 加或改一个会话（认 `profileId`/`poolId`） |
+| POST | `/session` | `{sessionId, patch}` 加或改一个会话（认 `profileId`/`poolId`/`cueId`） |
 | POST | `/session/remove` | `{sessionId}` 删登记（不删会话本身） |
 | POST | `/reset` | `{sessionId?}` 权重归零 |
 | GET | `/runs` | 抽到的卡：`?limit=60`，每条带抽到什么、多少分、权重前后 |
@@ -153,7 +160,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 
 | 文件 | 内容 |
 | --- | --- |
-| `poke/config.json` | 方案 / 事件池 / 会话 / 话头 |
+| `poke/config.json` | 方案 / 事件池 / 会话 / 话头（多套 + 默认那套） |
 | `poke/state.json` | 每个会话的权重与窗口 |
 | `poke/history.jsonl` | 每次开口（4MB 滚动，留最近 4000 行） |
 | `poke/ledger.jsonl` | 权重流水（涨/加分/结算，8MB 滚动，留 60 天） |
@@ -166,10 +173,10 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | 页签 | 能干什么 |
 | --- | --- |
 | 总览 | 总开关、干跑开关、立刻抽一发；每个会话的权重条 / 今天说了几次 / 上次打分；最近开口 |
-| 会话 | 每张卡选「权重方案」和「事件池」两个下拉；开关、名字、归零、抽一发、删；底部「现在开着的会话」点一下直接加 |
+| 会话 | 每张卡选「权重方案」「事件池」「话头」三个下拉；开关、名字、归零、抽一发、删；底部「现在开着的会话」点一下直接加 |
 | 方案 | 新建 / 复制 / 删除权重方案，改九项数字与免打扰时段 |
 | 事件 | 顶部选事件池（可新建 / 删除 / 恢复默认），整表改名字、份数、加分、补充提示 |
-| 话头 | 改模板、点占位符插入、实时预览；固定那三句只读展示 |
+| 话头 | 多套话头：切换 / 新建 / 改名 / 删 / 设为默认，改模板、点占位符、预览；固定那两句只读展示 |
 | 抽到的卡 | 最近 60 条：时间、会话、抽到什么、几分、权重怎么变 |
 | 权重流水 | 最近 200 条：时间、会话、怎么变的、变了多少、权重区间，可按类型过滤 |
 

@@ -17,12 +17,12 @@ import { join } from 'node:path'
 
 import {
   defaultConfig, normalizeConfig, normalizeSession, normalizeProfile,
-  writeConfig, readConfig, profileOf, poolOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
+  writeConfig, readConfig, profileOf, poolOf, cueOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
 } from '../lib/config.mjs'
 import { tickOnce, labelOf } from '../lib/tick.mjs'
 import { parseScore, costOf, settleRound, createFeedback, textOfMessage } from '../lib/feedback.mjs'
 import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
-import { renderCue } from '../lib/cue.mjs'
+import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } from '../lib/cue.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
@@ -352,4 +352,56 @@ test('反馈：没写分数按 5 分（50）算', () => {
   ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
   assert.equal(readBuckets(h)['session-aaaa1111'].w, 0) // 60 - (40 + 20)
   fb.dispose()
+})
+
+test('话头多套：老配置只有 cue 一份 → 自动包成一套「默认」，模板不丢', () => {
+  const cfg = normalizeConfig({ cue: { template: '[老话头] {{line}}', empty: '没料' } })
+  assert.equal(cfg.cues.length, 1)
+  assert.equal(cfg.cues[0].id, 'c1')
+  assert.equal(cfg.cues[0].name, '默认')
+  assert.equal(cfg.cues[0].template, '[老话头] {{line}}')
+  assert.equal(cfg.cues[0].empty, '没料')
+  assert.equal(cfg.defaultCueId, 'c1')
+})
+
+test('话头多套：会话能绑某一套，没绑用默认那套，绑到不存在的退回默认', () => {
+  const cfg = normalizeConfig({
+    cues: [{ id: 'c1', name: '日常', template: 'A {{line}}' }, { id: 'c2', name: '深夜', template: 'B {{line}}' }],
+    defaultCueId: 'c2',
+    sessions: [
+      { sessionId: 'session-aaaaaaaa-1111', cueId: 'c1' },
+      { sessionId: 'session-bbbbbbbb-2222' },
+      { sessionId: 'session-cccccccc-3333', cueId: 'c9' },
+    ],
+  })
+  assert.equal(cueOf(cfg, cfg.sessions[0]).name, '日常')
+  assert.equal(cueOf(cfg, cfg.sessions[1]).name, '深夜')
+  assert.equal(cfg.sessions[2].cueId, '')
+  assert.equal(cueOf(cfg, cfg.sessions[2]).name, '深夜')
+  assert.equal(cueOf(cfg, null).name, '深夜')
+})
+
+test('话头多套：id 重复只留一条、最多 12 套、名字空叫「未命名」', () => {
+  const dup = normalizeCues([{ id: 'c1', name: '甲', template: 'x' }, { id: 'c1', name: '乙', template: 'y' }])
+  assert.equal(dup.length, 1)
+  assert.equal(dup[0].name, '甲')
+  assert.equal(normalizeCueSet({ id: 'c3' }).name, '未命名')
+  assert.equal(newCueId([{ id: 'c1' }, { id: 'c3' }]), 'c2')
+  const many = normalizeCues(Array.from({ length: 20 }, (_, i) => ({ id: 'c' + (i + 1), name: 'n' + i })))
+  assert.equal(many.length, CUE_SETS_MAX)
+})
+
+test('话头多套：存盘读回来，会话绑的那套还在', () => {
+  const home = mkdtempSync(join(tmpdir(), 'poke-cue-'))
+  const cfg = defaultConfig()
+  cfg.cues.push(normalizeCueSet({ name: '群里', template: '群话头 {{line}}' }, newCueId(cfg.cues)))
+  const id = cfg.cues[cfg.cues.length - 1].id
+  cfg.defaultCueId = id
+  cfg.sessions.push(normalizeSession({ sessionId: 'session-dddddddd-4444', cueId: 'c1' }))
+  assert.equal(writeConfig(home, cfg), true)
+  const back = readConfig(home)
+  assert.equal(back.cues.length, 2)
+  assert.equal(back.defaultCueId, id)
+  assert.equal(back.sessions[0].cueId, 'c1')
+  assert.equal(cueOf(back, back.sessions[0]).id, 'c1')
 })
