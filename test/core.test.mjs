@@ -25,6 +25,7 @@ import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
 import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } from '../lib/cue.mjs'
 import { parseTimes, dueSlot, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
+import { eventCost, eventAfterMin } from '../lib/events.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
 
@@ -145,11 +146,14 @@ test('话头：抽卡轮渲染出该有的东西', () => {
   assert.doesNotMatch(text, /插件定时塞给你/) // 固定尾注整段撤掉
 })
 
-test('闸门：会话关了就不跑', async () => {
+test('闸门：会话关了，拍子不跳（手动/定时/回访照走）', async () => {
   const h = home()
   const cfg = cfgWith({}, { enabled: false })
-  const out = await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, inject: async () => ({ ok: true }) })
   assert.equal(out.results[0].skipped, 'session-off')
+  // 2026-12-02：开关只管「拍子」；手动抽一发（force）不该被它挡住
+  const out2 = await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  assert.equal(out2.results[0].skipped, undefined)
 })
 
 test('闸门：免打扰期间不涨权重（方案里的免打扰）', async () => {
@@ -476,4 +480,99 @@ test('定时抽卡：关着的时候一律不抽；存盘读回来还在', () =>
   assert.deepEqual(back.profiles[0].scheduleTimes, ['09:00', '21:30'])
   assert.equal(back.profiles[0].scheduleEnabled, true)
   assert.equal(back.profiles[0].scheduleScope, 'first')
+})
+
+test('事件独立扣分：填了 cost 按事件的扣，没填回落到 releaseBase', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40 })
+  assert.equal(eventCost({ cost: 7 }), 7)
+  assert.equal(eventCost({}), null)
+  assert.equal(eventCost({ cost: -3 }), null)
+  assert.equal(eventAfterMin({ afterMin: 25 }), 25)
+  assert.equal(eventAfterMin({ afterMin: 0 }), 0)
+  assert.equal(eventAfterMin({}), 0)
+
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, cost: 7 }))
+  await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  const spend = readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n')
+    .map((x) => JSON.parse(x)).filter((r) => r.kind === 'spend').pop()
+  assert.equal(spend.delta, -7)
+
+  const h2 = home()
+  cfg.pools[0].events = cfg.pools[0].events.map((e) => ({ ...e, cost: null }))
+  await tickOnce({ ctx: {}, home: h2, cfg, force: true, inject: async () => ({ ok: true }) })
+  const spend2 = readFileSync(join(h2, 'ledger.jsonl'), 'utf8').trim().split('\n')
+    .map((x) => JSON.parse(x)).filter((r) => r.kind === 'spend').pop()
+  assert.equal(spend2.delta, -40)
+})
+
+test('事件带 afterMin：抽中当场排一条回访，时间 = 现在 + 分钟数', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterMin: 25 }))
+  const got = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true, now,
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  assert.equal(out.results[0].skipped, undefined)
+  assert.equal(got.length, 1)
+  assert.equal(got[0].at, now + 25 * 60_000)
+  assert.equal(got[0].sessionId, 'session-aaaa1111')
+  assert.equal(got[0].eventId, cfg.pools[0].events[0].id)
+
+  // afterMin 为 0 就不排
+  const h2 = home()
+  const got2 = []
+  cfg.pools[0].events = cfg.pools[0].events.map((e) => ({ ...e, afterMin: 0 }))
+  await tickOnce({
+    ctx: {}, home: h2, cfg, force: true, now,
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got2.push(x); return true },
+  })
+  assert.equal(got2.length, 0)
+})
+
+test('回访轮：用同一张卡，不重抽、不加分、不重扣，只注入一次', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterMin: 25 }))
+  const evId = cfg.pools[0].events[0].id
+  const texts = []
+  const got = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true, afterEventId: evId,
+    inject: async (_ctx, _sid, text) => { texts.push(text); return { ok: true } },
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  assert.equal(out.results[0].skipped, undefined)
+  assert.equal(out.results[0].event, evId)
+  assert.equal(texts.length, 1)
+  const rows = existsSync(join(h, 'ledger.jsonl'))
+    ? readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').map((x) => JSON.parse(x))
+    : []
+  assert.equal(rows.filter((r) => r.kind === 'spend').length, 0)
+  assert.equal(rows.filter((r) => r.kind === 'bonus').length, 0)
+  assert.equal(got.length, 0, '回访轮不能再排回访')
+})
+
+test('会话开关关掉：拍子不跳，但方案里的定时到点照抽', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith({}, { enabled: false }, {
+    threshold: 0, risePerTick: 0, triggerPmax: 1,
+    scheduleEnabled: true, scheduleTimes: ['21:45'],
+  })
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].skipped, undefined)
+  assert.equal(out.results[0].scheduled, '21:45')
+  assert.ok(out.results[0].event)
+
+  // 没有定时、开关关着：拍子就不该跳
+  const h2 = home()
+  const cfg2 = cfgWith({}, { enabled: false }, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const out2 = await tickOnce({ ctx: {}, home: h2, cfg: cfg2, now, inject: async () => ({ ok: true }) })
+  assert.equal(out2.results[0].skipped, 'session-off')
 })
