@@ -17,13 +17,13 @@ import { join } from 'node:path'
 
 import {
   defaultConfig, normalizeConfig, normalizeSession, normalizeProfile,
-  writeConfig, readConfig, profileOf, poolOf, cueOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
+  writeConfig, readConfig, profileOf, poolOf, cueOf, normalizeTimer, timersOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
 } from '../lib/config.mjs'
 import { tickOnce, labelOf } from '../lib/tick.mjs'
 import { parseScore, costOf, settleRound, createFeedback, textOfMessage } from '../lib/feedback.mjs'
 import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
 import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } from '../lib/cue.mjs'
-import { parseTimes, dueSlot, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
+import { parseTimes, dueSlotFor, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
 import { eventCost, eventAfterMin } from '../lib/events.mjs'
 import { createAftercare } from '../lib/after.mjs'
@@ -209,7 +209,7 @@ test('成功注入：写历史、写记录、推窗口、加事件分', async ()
   const b = readBuckets(h)['session-aaaa1111']
   assert.equal(b.todayCount, 1)
   assert.equal(b.window.length, 1)
-  assert.ok(b.w > 0) // 抽中事件有加分
+  assert.equal(b.w, 0) // 没填扣分、方案默认也 0 → 权重不动
   const rows = readFileSync(join(h, 'history.jsonl'), 'utf8').trim().split('\n')
   assert.equal(rows.length, 1)
   assert.equal(JSON.parse(rows[0]).delivered, true)
@@ -231,12 +231,20 @@ test('抽到即扣：抽中卡当场按 releaseBase 扣，不等注入结果', a
   })
   assert.equal(out.results[0].ok, true)
   const b = readBuckets(h)['session-aaaa1111']
-  const bonusRow = JSON.parse(readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').filter((x) => x.includes('"bonus"')).pop())
-  assert.equal(b.w, Math.round((bonusRow.w1 - 40) * 10) / 10) // 加分后立刻扣 40
   assert.equal(before, undefined) // 本来是空的，涨跌都在这一拍里
   const spendRow = JSON.parse(readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').filter((x) => x.includes('"spend"')).pop())
   assert.equal(spendRow.delta, -40)
-  assert.equal(spendRow.w0, bonusRow.w1)
+  assert.equal(spendRow.w0, 0)
+  assert.equal(b.w, spendRow.w1)
+})
+
+test('抽到即加：扣分填负数，权重就往上走', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40, wFloor: -100 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e) => ({ ...e, cost: -7 }))
+  await tickOnce({ ctx: {}, home: h, cfg, force: true, inject: async () => ({ ok: true }) })
+  const spend = JSON.parse(readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').filter((x) => x.includes('"spend"')).pop())
+  assert.equal(spend.delta, 7, '-7 的扣分等于加 7')
 })
 
 test('dryRun：渲染但不注入、不记账、不写记录', async () => {
@@ -262,12 +270,11 @@ test('会话没在跑：不记账、不写历史', async () => {
   assert.equal(out.results[0].skipped, 'inject-not-running')
   assert.equal(existsSync(join(h, 'history.jsonl')), false)
   assert.equal(recentRuns(h, 5).length, 0)
-  // 0.3.1：没注进去也照扣——抽到就算发生（先加分、再扣 releaseBase）
+  // 没注进去也照扣——抽到就算发生
   const rows = readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').map((x) => JSON.parse(x))
-  const bonus = rows.filter((r) => r.kind === 'bonus').pop()
   const spend = rows.filter((r) => r.kind === 'spend').pop()
   assert.equal(spend.delta, -40)
-  assert.equal(spend.w0, bonus.w1)
+  assert.equal(spend.w0, 0)
   assert.equal(out.results[0].w, spend.w1)
 })
 
@@ -447,40 +454,79 @@ test('定时抽卡：时刻表洗干净（去重、升序、认全角冒号、�
   assert.equal(many.length, TIMES_MAX)
 })
 
-test('定时抽卡：到点才算，抽过的不再抽，第二天的同名档要重抽', () => {
-  const p = normalizeProfile({ id: 'p1', name: '定量', scheduleEnabled: true, scheduleTimes: ['09:00'] })
+test('定时卡：到点才算，抽过的不再抽，第二天的同名档要重抽', () => {
+  const t = normalizeTimer({ id: 't1', name: '早上', time: '09:00' })
+  const times = [t.time]
   const at = (h, m, day) => new Date(2026, 10, day, h, m, 0, 0).getTime()
-  assert.equal(dueSlot(p, [], at(8, 59, 30)), null, '没到点不该抽')
-  const first = dueSlot(p, [], at(9, 0, 30))
+  assert.equal(dueSlotFor(times, [], at(8, 59, 30), t.id), null, '没到点不该抽')
+  const first = dueSlotFor(times, [], at(9, 0, 30), t.id)
   assert.equal(first.hhmm, '09:00')
   assert.equal(first.missed, false)
+  assert.ok(first.slotId.includes('t1'), '档位要带卡片 id，两张卡同刻不能互相顶掉')
   const fired = markFired([], first.slotId)
-  assert.equal(dueSlot(p, fired, at(9, 1, 30)), null, '同一档抽过就不该再抽')
-  assert.equal(dueSlot(p, fired, at(9, 0, 31)).hhmm, '09:00', '第二天同一时刻还得抽')
+  assert.equal(dueSlotFor(times, fired, at(9, 1, 30), t.id), null, '同一档抽过就不该再抽')
+  assert.equal(dueSlotFor(times, fired, at(9, 0, 31), t.id).hhmm, '09:00', '第二天同一时刻还得抽')
 })
 
-test('定时抽卡：迟到超过 CATCHUP_MIN 只算错过，不补抽', () => {
-  const p = normalizeProfile({ id: 'p1', name: '定量', scheduleEnabled: true, scheduleTimes: ['09:00'] })
+test('定时卡：迟到超过 CATCHUP_MIN 只算错过，不补抽', () => {
   const late = new Date(2026, 10, 30, 9, CATCHUP_MIN + 5, 0, 0).getTime()
-  const slot = dueSlot(p, [], late)
+  const slot = dueSlotFor(['09:00'], [], late, 't1')
   assert.equal(slot.missed, true)
   assert.ok(slot.lateMin > CATCHUP_MIN)
   assert.equal(slotKey(late, '09:00').endsWith('09:00'), true)
 })
 
-test('定时抽卡：关着的时候一律不抽；存盘读回来还在', () => {
-  const off = normalizeProfile({ id: 'p1', scheduleEnabled: false, scheduleTimes: ['09:00'] })
-  assert.equal(dueSlot(off, [], new Date(2026, 10, 30, 9, 5, 0, 0).getTime()), null)
+test('定时卡：卡自己关着就不交出来；两张卡绑在会话上；存盘读回来还在', () => {
+  const cfg0 = defaultConfig()
+  cfg0.timers = [normalizeTimer({ id: 't1', name: '早上', time: '09:00', enabled: false })]
+  assert.deepEqual(timersOf(cfg0, { timers: ['t1'] }), [], '卡关着就当没绑')
+
   const home = mkdtempSync(join(tmpdir(), 'poke-sched-'))
   const cfg = defaultConfig()
-  cfg.profiles[0].scheduleEnabled = true
-  cfg.profiles[0].scheduleTimes = ['21:30', '09:00']
-  cfg.profiles[0].scheduleScope = 'first'
+  cfg.timers = [
+    normalizeTimer({ id: 't1', name: '早上', time: '09:00' }),
+    normalizeTimer({ id: 't2', name: '晚上', time: '21:30' }),
+  ]
+  cfg.sessions = [normalizeSession({ sessionId: 'session-aaaa1111', timers: ['t1', 't2'] })]
   assert.equal(writeConfig(home, cfg), true)
   const back = readConfig(home)
-  assert.deepEqual(back.profiles[0].scheduleTimes, ['09:00', '21:30'])
-  assert.equal(back.profiles[0].scheduleEnabled, true)
-  assert.equal(back.profiles[0].scheduleScope, 'first')
+  assert.deepEqual(back.timers.map((t) => t.time), ['09:00', '21:30'])
+  assert.deepEqual(back.sessions[0].timers, ['t1', 't2'])
+  assert.equal(timersOf(back, back.sessions[0]).length, 2)
+})
+
+test('定时卡：老配置（方案里的 scheduleTimes）自动拆成卡并绑回会话', () => {
+  const legacy = normalizeConfig({
+    profiles: [{ id: 'p1', name: '常用', scheduleEnabled: true, scheduleTimes: ['09:00', '21:30'] }],
+    sessions: [{ sessionId: 'session-aaaa1111', profileId: 'p1' }],
+  })
+  assert.equal(legacy.timers.length, 2)
+  assert.deepEqual(legacy.timers.map((t) => t.time), ['09:00', '21:30'])
+  assert.deepEqual(legacy.sessions[0].timers, legacy.timers.map((t) => t.id))
+})
+
+test('定时卡：固定一件事时，卡上写的名字、扣多少、加分都算数（加分可为负）', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 9, 0, 5).getTime()
+  const cfg = cfgWith(
+    {
+      timers: [normalizeTimer({
+        id: 't1', name: '早上', time: '09:00', mode: 'event',
+        label: '叫他喝口水', cost: 12, bonus: -5,
+      })],
+    },
+    { timers: ['t1'], enabled: false },
+    { threshold: 100, risePerTick: 0, triggerPmax: 0 },
+  )
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, inject: async () => ({ ok: true }) })
+  const r = out.results[0]
+  assert.equal(r.scheduled, '早上 09:00')
+  assert.equal(r.event, 'timer:t1')
+  assert.equal(recentRuns(h, 5)[0].eventLabel, '叫他喝口水')
+  const rows = readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').map((x) => JSON.parse(x))
+  const spend = rows.filter((x) => x.kind === 'spend').pop()
+  assert.equal(spend.delta, -12, '扣多少用卡上的')
+  assert.equal(rows.filter((x) => x.kind === 'bonus').length, 0, '不再有单独的加分流水')
 })
 
 test('事件独立扣分：填了 cost 按事件的扣，没填回落到 releaseBase', async () => {
@@ -488,7 +534,7 @@ test('事件独立扣分：填了 cost 按事件的扣，没填回落到 release
   const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40 })
   assert.equal(eventCost({ cost: 7 }), 7)
   assert.equal(eventCost({}), null)
-  assert.equal(eventCost({ cost: -3 }), null)
+  assert.equal(eventCost({ cost: -3 }), -3, '负数就是加分')
   assert.equal(eventAfterMin({ afterMin: 25 }), 25)
   assert.equal(eventAfterMin({ afterMin: 0 }), 0)
   assert.equal(eventAfterMin({}), 0)
@@ -559,16 +605,17 @@ test('回访轮：用同一张卡，不重抽、不加分、不重扣，只注�
   assert.equal(got.length, 0, '回访轮不能再排回访')
 })
 
-test('会话开关关掉：拍子不跳，但方案里的定时到点照抽', async () => {
+test('会话开关关掉：拍子不跳，但绑的定时卡到点照抽', async () => {
   const h = home()
   const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
-  const cfg = cfgWith({}, { enabled: false }, {
-    threshold: 0, risePerTick: 0, triggerPmax: 1,
-    scheduleEnabled: true, scheduleTimes: ['21:45'],
-  })
+  const cfg = cfgWith(
+    { timers: [normalizeTimer({ id: 't1', name: '晚上', time: '21:45' })] },
+    { enabled: false, timers: ['t1'] },
+    { threshold: 0, risePerTick: 0, triggerPmax: 1 },
+  )
   const out = await tickOnce({ ctx: {}, home: h, cfg, now, inject: async () => ({ ok: true }) })
   assert.equal(out.results[0].skipped, undefined)
-  assert.equal(out.results[0].scheduled, '21:45')
+  assert.equal(out.results[0].scheduled, '晚上 21:45')
   assert.ok(out.results[0].event)
 
   // 没有定时、开关关着：拍子就不该跳
@@ -628,4 +675,20 @@ test('回访待办把这句话存下来，重启读回来还在', async () => {
   b.restore()
   assert.deepEqual(b.list().map((x) => x.text), ['手写的那句'])
   b.stop()
+})
+
+test('定时卡：扣分负数能落盘读回，固定一件事没填就落 40', () => {
+  const h = home()
+  const cfg = defaultConfig()
+  cfg.timers = [
+    normalizeTimer({ id: 't1', name: '晚上', time: '21:30', mode: 'event', label: '喝水', cost: -7 }),
+    normalizeTimer({ id: 't2', name: '中午', time: '12:00', mode: 'event', label: '吃饭' }),
+  ]
+  cfg.sessions = [{ sessionId: 'session-abc12345', label: '私聊', enabled: true, profileId: cfg.profiles[0].id, poolId: cfg.pools[0].id, cueId: '', timers: ['t1', 't2'] }]
+  writeConfig(h, cfg)
+  const back = readConfig(h)
+  assert.equal(back.timers.find((t) => t.id === 't1').cost, -7, '负数就是加分，别被夹成 0')
+  assert.equal(back.timers.find((t) => t.id === 't2').cost, 40, '固定一件事没填 = 40')
+  assert.deepEqual(back.sessions[0].timers, ['t1', 't2'], '绑定要落盘')
+  assert.ok(readFileSync(join(h, 'config.json'), 'utf8').includes('-7'), '磁盘上真有这个数')
 })

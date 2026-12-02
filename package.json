@@ -1,6 +1,6 @@
 {
   "name": "dsh-poke",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "抽卡机（dsh-poke）：只负责定时喊醒会话——按权重抽一件事、渲染一段话头、注进指定会话。不接任何 IM、不发消息、不带人格。",
   "type": "module",
   "main": "lib/index.js",
