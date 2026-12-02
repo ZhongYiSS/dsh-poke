@@ -26,6 +26,7 @@ import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } fro
 import { parseTimes, dueSlot, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
 import { eventCost, eventAfterMin } from '../lib/events.mjs'
+import { createAftercare } from '../lib/after.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
 
@@ -575,4 +576,56 @@ test('会话开关关掉：拍子不跳，但方案里的定时到点照抽', as
   const cfg2 = cfgWith({}, { enabled: false }, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
   const out2 = await tickOnce({ ctx: {}, home: h2, cfg: cfg2, now, inject: async () => ({ ok: true }) })
   assert.equal(out2.results[0].skipped, 'session-off')
+})
+
+test('回访那句：手写了就原样说，不套模板；留空就再说一遍同一件事', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({
+    ...e, enabled: i === 0, afterMin: 30, afterText: '刚才那事我又想了想，还是想跟你说一声。',
+  }))
+  const got = []
+  await tickOnce({
+    ctx: {}, home: h, cfg, force: true, now,
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  assert.equal(got[0].text, '刚才那事我又想了想，还是想跟你说一声。')
+
+  // 回访轮：带着那句回来，注入的就是手写原文
+  const texts = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true, now,
+    afterEventId: got[0].eventId, afterText: got[0].text,
+    inject: async (_ctx, _sid, text) => { texts.push(text); return { ok: true } },
+  })
+  assert.equal(out.results[0].skipped, undefined)
+  assert.equal(texts.length, 1)
+  assert.equal(texts[0], '刚才那事我又想了想，还是想跟你说一声。')
+  assert.doesNotMatch(texts[0], /\[抽卡\]/)
+
+  // 留空：回到同一张卡的话头（带 [抽卡] 头）
+  const h2 = home()
+  const texts2 = []
+  await tickOnce({
+    ctx: {}, home: h2, cfg, force: true, now,
+    afterEventId: cfg.pools[0].events[0].id, afterText: '',
+    inject: async (_ctx, _sid, text) => { texts2.push(text); return { ok: true } },
+  })
+  assert.match(texts2[0], /\[抽卡\]/)
+})
+
+test('回访待办把这句话存下来，重启读回来还在', async () => {
+  const h = home()
+  const now = Date.now()
+  const a = createAftercare({ home: h, now: () => now, onFire: async () => {} })
+  a.schedule({ sessionId: 'session-aaaa1111', at: now + 60_000, eventId: 'chat', text: '手写的那句' })
+  assert.deepEqual(a.list().map((x) => x.text), ['手写的那句'])
+  a.stop()
+
+  const b = createAftercare({ home: h, now: () => now, onFire: async () => {} })
+  b.restore()
+  assert.deepEqual(b.list().map((x) => x.text), ['手写的那句'])
+  b.stop()
 })
