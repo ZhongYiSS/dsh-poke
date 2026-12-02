@@ -199,7 +199,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | POST | `/session/remove` | `{sessionId}` 删登记（不删会话本身） |
 | POST | `/reset` | `{sessionId?}` 权重归零 |
 | GET | `/runs` | 抽到的卡：`?limit=60`，每条带抽到什么、多少分、权重前后 |
-| GET | `/ledger` | 权重流水：`?limit=200`，每条带 kind（rise/spend/settle/bonus）、delta、w0→w1 |
+| GET | `/ledger` | 权重流水：`?limit=200`，每条带 kind（rise/spend/reset）、delta、w0→w1 |
 | GET | `/running` | 宿主现在开着的会话 id |
 | GET | `/history` | 最近几次开口记录 |
 

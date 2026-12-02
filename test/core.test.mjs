@@ -20,8 +20,7 @@ import {
   writeConfig, readConfig, profileOf, poolOf, cueOf, normalizeTimer, timersOf, PROFILE_DEFAULTS, SESSION_DEFAULTS,
 } from '../lib/config.mjs'
 import { tickOnce, labelOf } from '../lib/tick.mjs'
-import { parseScore, costOf, settleRound, createFeedback, textOfMessage } from '../lib/feedback.mjs'
-import { appendRun, scoreRun, recentRuns } from '../lib/runs.mjs'
+import { appendRun, recentRuns } from '../lib/runs.mjs'
 import { renderCue, normalizeCues, normalizeCueSet, newCueId, CUE_SETS_MAX } from '../lib/cue.mjs'
 import { parseTimes, dueSlotFor, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } from '../lib/schedule.mjs'
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
@@ -218,7 +217,6 @@ test('成功注入：写历史、写记录、推窗口、加事件分', async ()
   assert.equal(runs.length, 1)
   assert.equal(runs[0].sessionId, 'session-aaaa1111')
   assert.equal(typeof runs[0].event, 'string')
-  assert.equal(runs[0].score, null)
 })
 
 test('抽到即扣：抽中卡当场按 releaseBase 扣，不等注入结果', async () => {
@@ -278,119 +276,12 @@ test('会话没在跑：不记账、不写历史', async () => {
   assert.equal(out.results[0].w, spend.w1)
 })
 
-test('记录：分数只补给最近一条没打分的，补过就不再动', () => {
-  const h = home()
-  appendRun(h, { at: 1, sessionId: 'session-a', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
-  appendRun(h, { at: 2, sessionId: 'session-b', event: 'video', eventLabel: '刷视频', w0: 50, w1: 60, text: 'y' })
-  assert.equal(scoreRun(h, 'session-a', 80, 3), true)
-  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-a').score, 80)
-  // 已经打过分，再补就返回 false、不改旧值
-  assert.equal(scoreRun(h, 'session-a', 10, 4), false)
-  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-a').score, 80)
-  // 别的会话不受影响
-  assert.equal(recentRuns(h, 5).find((r) => r.sessionId === 'session-b').score, null)
-  // 没记录过的会话：补不上，不编
-  assert.equal(scoreRun(h, 'session-zzz', 50, 5), false)
-})
-
 test('记录：只留最近 RUNS_MAX 条', () => {
   const h = home()
   for (let i = 0; i < 410; i += 1) appendRun(h, { at: i, sessionId: 'session-a', event: 'chat', text: 'x' })
   const rows = recentRuns(h, 999)
   assert.ok(rows.length <= 400)
   assert.equal(rows[0].at, 409) // 倒序，最新在前
-})
-
-test('分数解析：0-10 与 0-100 都认', () => {
-  assert.equal(parseScore('聊得不错 [SCORE 8]'), 80)
-  assert.equal(parseScore('[SCORE 100]'), 100)
-  assert.equal(parseScore('[SCORE 0]'), 0)
-  assert.equal(parseScore('没有分数'), null)
-})
-
-test('结算：分越高扣得越少', () => {
-  assert.ok(costOf(0) > costOf(50))
-  assert.ok(costOf(50) > costOf(100))
-  assert.equal(costOf(100, { base: 40, span: 40 }), 40)
-  assert.equal(costOf(0, { base: 40, span: 40 }), 80)
-  assert.equal(settleRound(60, 80, { base: 40, span: 40, floor: -50 }), 12)
-  assert.equal(settleRound(0, 0, { base: 40, span: 40, floor: -50 }), -50)
-})
-
-test('textOfMessage：只取 text 段', () => {
-  const t = textOfMessage({ content: [{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }] })
-  assert.equal(t, 'a\nb')
-})
-
-/** 造一个假的 ctx：只实现 we subscribe 的 on()，手动 fire 事件 */
-function fakeCtx() {
-  const handlers = []
-  return {
-    on(name, fn) { handlers.push({ name, fn }) },
-    emit(name, session, event) { for (const h of handlers) if (h.name === name) h.fn(session, event) },
-    handlerCount: () => handlers.length,
-  }
-}
-
-test('反馈：armed 才结算，分数按方案扣，并补进记录', async () => {
-  const h = home()
-  const ctx = fakeCtx()
-  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
-  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
-  appendRun(h, { at: 1, sessionId: 'session-aaaa1111', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
-
-  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
-  assert.equal(fb.pendingCount(), 0)
-  fb.arm('session-aaaa1111')
-  assert.equal(fb.pendingCount(), 1)
-
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
-    type: 'assistant/message',
-    data: { message: { content: [{ type: 'text', text: '聊得开心 [SCORE 10]' }] } },
-  })
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
-
-  assert.equal(fb.pendingCount(), 0)
-  const b = readBuckets(h)['session-aaaa1111']
-  assert.equal(b.w, 20) // 60 - (40 + 0) = 20
-  assert.equal(recentRuns(h, 5)[0].score, 100)
-  fb.dispose()
-})
-
-test('反馈：HOLD 不结算（权重不动、记录不补分）', () => {
-  const h = home()
-  const ctx = fakeCtx()
-  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
-  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
-  appendRun(h, { at: 1, sessionId: 'session-aaaa1111', event: 'chat', eventLabel: '说句话', w0: 50, w1: 60, text: 'x' })
-
-  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
-  fb.arm('session-aaaa1111')
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
-    type: 'assistant/message',
-    data: { message: { content: [{ type: 'text', text: '[HOLD]' }] } },
-  })
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
-
-  assert.equal(readBuckets(h)['session-aaaa1111'].w, 60)
-  assert.equal(recentRuns(h, 5)[0].score, null)
-  fb.dispose()
-})
-
-test('反馈：没写分数按 5 分（50）算', () => {
-  const h = home()
-  const ctx = fakeCtx()
-  const cfg = cfgWith({}, {}, { releaseBase: 40, releaseSpan: 40, wFloor: -50 })
-  writeBuckets(h, { 'session-aaaa1111': { ...bucketOf({}, 'session-aaaa1111'), w: 60 } })
-  const fb = createFeedback({ ctx, home: h, getConfig: () => cfg, clock: () => 10_000 })
-  fb.arm('session-aaaa1111')
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, {
-    type: 'assistant/message',
-    data: { message: { content: [{ type: 'text', text: '忘了打分' }] } },
-  })
-  ctx.emit('session/event', { id: 'session-aaaa1111' }, { type: 'turn/end', data: { reason: { kind: 'ok' } } })
-  assert.equal(readBuckets(h)['session-aaaa1111'].w, 0) // 60 - (40 + 20)
-  fb.dispose()
 })
 
 test('话头多套：老配置只有 cue 一份 → 自动包成一套「默认」，模板不丢', () => {
