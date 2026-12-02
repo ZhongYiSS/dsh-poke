@@ -216,7 +216,7 @@ test('成功注入：写历史、写记录、推窗口、加事件分', async ()
   assert.equal(runs[0].score, null)
 })
 
-test('开口即扣：注入成功当场按 releaseBase 扣，不等回复', async () => {
+test('抽到即扣：抽中卡当场按 releaseBase 扣，不等注入结果', async () => {
   const h = home()
   const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40, wFloor: -100 })
   const before = readBuckets(h)['session-aaaa1111']
@@ -257,6 +257,13 @@ test('会话没在跑：不记账、不写历史', async () => {
   assert.equal(out.results[0].skipped, 'inject-not-running')
   assert.equal(existsSync(join(h, 'history.jsonl')), false)
   assert.equal(recentRuns(h, 5).length, 0)
+  // 0.3.1：没注进去也照扣——抽到就算发生（先加分、再扣 releaseBase）
+  const rows = readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').map((x) => JSON.parse(x))
+  const bonus = rows.filter((r) => r.kind === 'bonus').pop()
+  const spend = rows.filter((r) => r.kind === 'spend').pop()
+  assert.equal(spend.delta, -40)
+  assert.equal(spend.w0, bonus.w1)
+  assert.equal(out.results[0].w, spend.w1)
 })
 
 test('记录：分数只补给最近一条没打分的，补过就不再动', () => {
