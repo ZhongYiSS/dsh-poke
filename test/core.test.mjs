@@ -692,3 +692,87 @@ test('定时卡：扣分负数能落盘读回，固定一件事没填就落 40',
   assert.deepEqual(back.sessions[0].timers, ['t1', 't2'], '绑定要落盘')
   assert.ok(readFileSync(join(h, 'config.json'), 'utf8').includes('-7'), '磁盘上真有这个数')
 })
+
+test('回访：卡被删了也认得出那件事——用当时的样子说，不再扣分、不再排回访', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 22, 0, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, cost: 7 }))
+  const got = []
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, now, force: true,
+    afterEventId: 'timer:t1', afterText: '',
+    afterEvent: { id: 'timer:t1', label: '叫他喝口水', hint: '', adapter: 'chat', cost: -3 },
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  const r = out.results[0]
+  assert.equal(r.ok, true)
+  assert.equal(r.event, 'timer:t1', '回访该用原来那张卡，不是随机抽一张')
+  assert.ok(r.text.includes('叫他喝口水'), '话头用当时那件事的名字')
+  assert.equal(got.length, 0, '回访轮不能再排回访')
+  const rows = existsSync(join(h, 'ledger.jsonl'))
+    ? readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').map((x) => JSON.parse(x))
+    : []
+  assert.equal(rows.filter((x) => x.kind === 'spend').length, 0, '回访不重复扣分')
+})
+
+test('回访：ID 对不上又没快照，就跳过（宁可不抽，也别随机抽一张再扣一次）', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 22, 0, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, now, force: true,
+    afterEventId: 'gone:1', afterText: '',
+    inject: async () => ({ ok: true }),
+  })
+  assert.equal(out.results[0].skipped, 'noevent')
+  assert.equal(existsSync(join(h, 'runs.json')) && readFileSync(join(h, 'runs.json'), 'utf8').includes('gone:1'), false)
+})
+
+test('定时卡：卡上指的池子没了，就跳过并说明，不偷偷改用会话自己的池', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith(
+    { timers: [normalizeTimer({ id: 't1', name: '晚上', time: '21:45', mode: 'pool', poolId: 'e99' })] },
+    { timers: ['t1'], enabled: false },
+    { threshold: 0, risePerTick: 0, triggerPmax: 1 },
+  )
+  const out = await tickOnce({ ctx: {}, home: h, cfg, now, inject: async () => ({ ok: true }) })
+  assert.equal(out.results[0].skipped, 'timer-pool-missing')
+})
+
+test('干跑不吃定时档：干跑几次都还抽得到，真开跑还能抽', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith(
+    { timers: [normalizeTimer({ id: 't1', name: '晚上', time: '21:45', mode: 'event', label: '说晚安' })] },
+    { timers: ['t1'], enabled: false },
+    { threshold: 0, risePerTick: 0, triggerPmax: 1 },
+  )
+  cfg.dryRun = true
+  const a = await tickOnce({ ctx: {}, home: h, cfg, now, inject: async () => ({ ok: true }) })
+  assert.equal(a.results[0].dryRun, true)
+  const b = await tickOnce({ ctx: {}, home: h, cfg, now: now + 60_000, inject: async () => ({ ok: true }) })
+  assert.equal(b.results[0].dryRun, true, '干跑过的那一档没被吃掉，还能再来')
+  cfg.dryRun = false
+  const c = await tickOnce({ ctx: {}, home: h, cfg, now: now + 120_000, inject: async () => ({ ok: true }) })
+  assert.equal(c.results[0].ok, true, '真开跑还能抽到同一档')
+})
+
+test('注入失败不吃定时档：下一次还能重来', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith(
+    { timers: [normalizeTimer({ id: 't1', name: '晚上', time: '21:45', mode: 'event', label: '说晚安' })] },
+    { timers: ['t1'], enabled: false },
+    { threshold: 0, risePerTick: 0, triggerPmax: 1 },
+  )
+  const bad = async () => ({ ok: false, error: 'not-running' })
+  const a = await tickOnce({ ctx: {}, home: h, cfg, now, inject: bad })
+  assert.equal(a.results[0].skipped, 'inject-not-running')
+  const b = await tickOnce({ ctx: {}, home: h, cfg, now: now + 60_000, inject: bad })
+  assert.equal(b.results[0].skipped, 'inject-not-running', '没注进去就不该吃掉档位')
+  const c = await tickOnce({ ctx: {}, home: h, cfg, now: now + 120_000, inject: async () => ({ ok: true }) })
+  assert.equal(c.results[0].ok, true)
+})
