@@ -138,10 +138,11 @@ test('话头：抽卡轮渲染出该有的东西', () => {
   assert.match(text, /\[抽卡\]/)
   assert.match(text, /深夜 · 今天第 2 次/)
   assert.match(text, /说句话/)
-  assert.match(text, /\[SCORE 0-10\]/)
+  assert.doesNotMatch(text, /\[SCORE/) // 2026-12-02：末尾不再有评分
   assert.doesNotMatch(text, /\[HOLD\]/) // 2026-11-30：新通道不会再吞消息，[HOLD] 撤掉
   assert.doesNotMatch(text, /泡泡/)
   assert.doesNotMatch(text, /本轮不用打分/)
+  assert.doesNotMatch(text, /插件定时塞给你/) // 固定尾注整段撤掉
 })
 
 test('闸门：会话关了就不跑', async () => {
@@ -190,7 +191,7 @@ test('闸门：换一套方案，门槛跟着变', async () => {
 
 test('成功注入：写历史、写记录、推窗口、加事件分', async () => {
   const h = home()
-  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 0 })
   const calls = []
   const out = await tickOnce({
     ctx: {}, home: h, cfg, force: true,
@@ -213,6 +214,24 @@ test('成功注入：写历史、写记录、推窗口、加事件分', async ()
   assert.equal(runs[0].sessionId, 'session-aaaa1111')
   assert.equal(typeof runs[0].event, 'string')
   assert.equal(runs[0].score, null)
+})
+
+test('开口即扣：注入成功当场按 releaseBase 扣，不等回复', async () => {
+  const h = home()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1, releaseBase: 40, wFloor: -100 })
+  const before = readBuckets(h)['session-aaaa1111']
+  const out = await tickOnce({
+    ctx: {}, home: h, cfg, force: true,
+    inject: async () => ({ ok: true }),
+  })
+  assert.equal(out.results[0].ok, true)
+  const b = readBuckets(h)['session-aaaa1111']
+  const bonusRow = JSON.parse(readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').filter((x) => x.includes('"bonus"')).pop())
+  assert.equal(b.w, Math.round((bonusRow.w1 - 40) * 10) / 10) // 加分后立刻扣 40
+  assert.equal(before, undefined) // 本来是空的，涨跌都在这一拍里
+  const spendRow = JSON.parse(readFileSync(join(h, 'ledger.jsonl'), 'utf8').trim().split('\n').filter((x) => x.includes('"spend"')).pop())
+  assert.equal(spendRow.delta, -40)
+  assert.equal(spendRow.w0, bonusRow.w1)
 })
 
 test('dryRun：渲染但不注入、不记账、不写记录', async () => {
