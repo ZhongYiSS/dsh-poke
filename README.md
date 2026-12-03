@@ -199,7 +199,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | POST | `/cue/preview` | `{cue, poolId?}` 拿三个事件的渲染样例 |
 | POST | `/session` | `{sessionId, patch}` 加或改一个会话（认 `profileId`/`poolId`/`cueId`） |
 | POST | `/session/remove` | `{sessionId}` 删登记（不删会话本身） |
-| POST | `/reset` | `{sessionId?}` 权重归零 |
+| POST | `/reset` | `{sessionId?}` 权重归零（会记一条 `kind: 'reset'` 流水） |
 | GET | `/runs` | 抽到的卡：`?limit=60`，每条带抽到什么、多少分、权重前后 |
 | GET | `/ledger` | 权重流水：`?limit=200`，每条带 kind（rise/spend/reset）、delta、w0→w1 |
 | GET | `/running` | 宿主现在开着的会话 id |

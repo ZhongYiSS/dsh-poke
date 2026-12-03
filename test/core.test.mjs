@@ -26,6 +26,7 @@ import { parseTimes, dueSlotFor, markFired, slotKey, TIMES_MAX, CATCHUP_MIN } fr
 import { readBuckets, writeBuckets, bucketOf } from '../lib/state.mjs'
 import { eventCost, eventAfterMin } from '../lib/events.mjs'
 import { createAftercare } from '../lib/after.mjs'
+import { appendLedger, readLedger, hourlyBuckets } from '../lib/ledger.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'poke-'))
 
@@ -698,4 +699,19 @@ test('注入失败不吃定时档：下一次还能重来', async () => {
   assert.equal(b.results[0].skipped, 'inject-not-running', '没注进去就不该吃掉档位')
   const c = await tickOnce({ ctx: {}, home: h, cfg, now: now + 120_000, inject: async () => ({ ok: true }) })
   assert.equal(c.results[0].ok, true)
+})
+
+test('归零那一下也要进流水：reset 那一笔能查到、也能进小时汇总', () => {
+  const h = home()
+  const at = new Date(2026, 11, 3, 15, 30, 0).getTime()
+  appendLedger(h, { at, chatId: 'session-aaaa1111', kind: 'reset', delta: -45, w0: 45, w1: 0, note: '面板归零' })
+  const rows = readLedger(h, 10)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].kind, 'reset')
+  assert.equal(rows[0].delta, -45)
+  assert.equal(rows[0].w1, 0)
+  const buckets = hourlyBuckets(rows)
+  assert.equal(buckets.length, 1)
+  assert.equal(buckets[0].end, 0)
+  assert.equal(buckets[0].rows.length, 1)
 })
