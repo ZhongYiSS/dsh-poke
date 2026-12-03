@@ -57,7 +57,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
       "threshold": 30,           // 硬门槛：低于它概率直接 0
       "risePerTick": 2,          // 每拍涨多少
       "triggerPmax": 0.3,        // 权重 100 时的命中率；实际 p = pmax × w / 100
-      "releaseBase": 40,         // 抽中一次就扣这么多（不管后面注没注进去）
+      "releaseBase": 40,         // 默认扣分：事件或定时卡上没填扣分时才用它
       "wFloor": -50,             // 权重地板
       "limitHours": 1,           // 滑动窗口：N 小时内……
       "limitMax": 20,            // ……最多开口 M 次（≤0 表示不限）
@@ -135,7 +135,7 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 | 这件事叫什么 | 固定一件事时显示在话头里的名字 |
 | 扣分 | 固定一件事时扣多少，默认 40；**填负数就是加分** |
 | 分钟后再说 | 固定一件事时要不要补一句回访，0 = 不补 |
-| 回访那句 | 回访时原样说的话，留空就说同一件事 |
+| 回访那句 | 回访时原样说的话；留空就默认「说句话」（不复述同一件事、也不扣分） |
 
 会话卡上有一排定时卡，勾几个就是绑几张。到点**硬抽**：权重门槛、免打扰、限流、掷骰全绕开。
 
