@@ -74,12 +74,13 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
       "eventId": "",               // mode=event 时：抽中的是哪件（或直接用下面几个字段）
       "label": "",                 // mode=event 时显示的名字
       "cost": 40,                  // 扣多少；填负数就是加分
+      "afterEnabled": false,       // 要不要回访（不勾就不看下面两个）
       "afterMin": 0,               // 分钟后再说一句（0 = 不补）
-      "afterText": ""              // 回访那句（留空就说同一件事）
+      "afterText": ""              // 回访那句（留空就默认「说句话」）
     }
   ],
   "pools": [
-    { "id": "e1", "name": "默认", "events": [{ "id": "chat", "label": "说句话", "weight": 24, "cost": 40, "afterMin": 25, "afterText": "", "enabled": true }] }
+    { "id": "e1", "name": "默认", "events": [{ "id": "chat", "label": "说句话", "weight": 24, "cost": 40, "afterEnabled": false, "afterMin": 25, "afterText": "", "enabled": true }] }
   ],
   "sessions": [
     {
@@ -109,13 +110,14 @@ dsh plugin --profile desktop add github:YOU/dsh-poke#<commit>
 
 ## 回访（说完 N 分钟再补一句）
 
-事件身上可以填「几分钟后再说」（0 = 不补）。抽中这件事时，插件就记一条待办，
-到点**用同一张卡**再喊一次：不重抽、不重复加分、也不重复扣分。
+事件（或定时卡）上有个「回访」开关，默认关着；不勾就不显示那两个填空。
+勾上以后填「几分钟后再说」（0 = 不补），抽中这件事时插件就记一条待办，
+到点**用同一张卡**再喊一次：不重抽、也不重复扣分。
 
 - 到点是**全硬**的：跟定时抽卡一样，不看权重门槛、不看免打扰、不看限流。
 - 只补一次：回访那一轮不会再排下一次回访。
 - 回访认的是**抽中时那件事**（连名字、扣分一起带着）：就算那件事后来被删了、卡被删了，也照原样说，不会临时换一张。
-- 每件事还能填「回访那句」：到点就原样说这句，不套话头模板；留空就再说一遍同一件事。
+- 每件事还能填「回访那句」：到点就原样说这句，不套话头模板；**留空就默认「说句话」**——不说同一件事，也不扣分。
 - 关机期间到点的会丢（超过 10 分钟宽限就算错过），不会开一次机喷一串。
 - 待办落在 `$DSH_HOME/poke/after-pending.json`，重启会自动接着等。
 

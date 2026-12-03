@@ -448,7 +448,7 @@ test('事件带 afterMin：抽中当场排一条回访，时间 = 现在 + 分�
   const h = home()
   const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
   const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
-  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterMin: 25 }))
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterEnabled: true, afterMin: 25 }))
   const got = []
   const out = await tickOnce({
     ctx: {}, home: h, cfg, force: true, now,
@@ -521,7 +521,7 @@ test('回访那句：手写了就原样说，不套模板；留空就再说一�
   const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
   const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
   cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({
-    ...e, enabled: i === 0, afterMin: 30, afterText: '刚才那事我又想了想，还是想跟你说一声。',
+    ...e, enabled: i === 0, afterEnabled: true, afterMin: 30, afterText: '刚才那事我又想了想，还是想跟你说一声。',
   }))
   const got = []
   await tickOnce({
@@ -552,6 +552,38 @@ test('回访那句：手写了就原样说，不套模板；留空就再说一�
     inject: async (_ctx, _sid, text) => { texts2.push(text); return { ok: true } },
   })
   assert.match(texts2[0], /\[抽卡\]/)
+})
+
+test('回访开关关着：afterMin 填了也不排', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterMin: 25 }))
+  const got = []
+  await tickOnce({
+    ctx: {}, home: h, cfg, force: true, now,
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  assert.equal(got.length, 0)
+})
+
+test('回访留空：默认「说句话」，不再复述同一件事、也不再扣一次', async () => {
+  const h = home()
+  const now = new Date(2026, 11, 2, 21, 45, 0).getTime()
+  const cfg = cfgWith({}, {}, { threshold: 0, risePerTick: 0, triggerPmax: 1 })
+  cfg.pools[0].events = cfg.pools[0].events.map((e, i) => ({ ...e, enabled: i === 0, afterEnabled: true, afterMin: 20, afterText: '' }))
+  const got = []
+  await tickOnce({
+    ctx: {}, home: h, cfg, force: true, now,
+    inject: async () => ({ ok: true }),
+    scheduleAfter: (x) => { got.push(x); return true },
+  })
+  assert.equal(got.length, 1)
+  assert.equal(got[0].eventId, 'chat')
+  assert.equal(got[0].text, '')
+  assert.equal(got[0].event.cost, 0)
+  assert.equal(got[0].event.label, '说句话')
 })
 
 test('回访待办把这句话存下来，重启读回来还在', async () => {
